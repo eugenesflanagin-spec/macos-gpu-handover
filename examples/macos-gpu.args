@@ -1,0 +1,39 @@
+# /etc/macos-gpu.args - your macOS VM's QEMU arguments, ONE PER LINE, without quotes and without "\" at the end.
+# An option and its value are two lines. Lines that start with # are ignored.
+# Copy them from the script you start your VM with. This example shows the usual parts of an OSX-KVM machine; the paths are made up.
+#
+# Leave out: -vga, -display, any virtual screen (vmware-svga, virtio-vga, qxl ...) and -no-shutdown.
+# macos-gpu adds by itself: the graphics card, a USB keyboard and mouse, -no-reboot and a monitor socket.
+# Required: -name, a q35 machine and -m.
+
+-name
+macOS
+-machine
+q35,accel=kvm
+-cpu
+Skylake-Client-v4,vendor=GenuineIntel,kvm=on,+invtsc,vmware-cpuid-freq=on
+-smp
+8,sockets=1,cores=4,threads=2
+-m
+16G
+# the SMC line of your own script goes here (-device, then isa-applesmc,osk=...)
+-drive
+if=pflash,format=raw,readonly=on,file=/path/to/OVMF_CODE_4M.fd
+-drive
+if=pflash,format=raw,file=/path/to/OVMF_VARS.fd
+-smbios
+type=2
+-device
+ich9-ahci,id=sata
+-drive
+id=OpenCore,if=none,snapshot=on,format=qcow2,file=/path/to/OpenCore-with-the-driver.qcow2
+-device
+ide-hd,bus=sata.2,drive=OpenCore
+-drive
+id=MacHDD,if=none,format=qcow2,file=/path/to/mac_hdd.qcow2
+-device
+ide-hd,bus=sata.4,drive=MacHDD
+-netdev
+user,id=net0
+-device
+virtio-net-pci,netdev=net0

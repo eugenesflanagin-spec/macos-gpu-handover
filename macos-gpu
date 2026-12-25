@@ -1,0 +1,403 @@
+#!/bin/bash
+# macos-gpu - Linux and a macOS virtual machine take turns with one Radeon RX 9070-series graphics card
+#
+#   macos-gpu check         look only: is everything ready? Changes nothing
+#   macos-gpu plan          print every step of a hand-over without doing any of them
+#   macos-gpu trial [MIN]   hand the card over for MIN minutes (default 10), then take it back. USE THIS FIRST
+#   macos-gpu start         hand the card over until the Mac shuts down
+#   macos-gpu back          take the card back now (over SSH, from a phone or another PC)
+#   macos-gpu status | log  what is happening | the last run's log
+#
+# The Linux desktop closes with ALL its programs, the card goes to the VM and the Mac appears on the monitor. When the Mac shuts down or
+# restarts, Linux takes the card back and shows the login screen. Linux keeps running the whole time and can be reached over SSH.
+# Settings: /etc/macos-gpu.conf and the VM's own QEMU arguments in /etc/macos-gpu.args. See README.md.
+#
+# macos-gpu-handover is Copyright (C) 2026 by Eugene Flanagin. Licensed under BSD-3-Clause.
+# The order of the card steps and the security-processor check follow tools/vm/proxmox/rdna4-passthrough.sh of
+# github.com/RX4Darwin/AMDRadeonRDNA4.kext, Copyright (c) 2026 Sunneva N. Mariu, BSD-3-Clause. See LICENSE and CREDITS.md.
+set -u
+VERSION=0.1.0-dev
+
+# ---- settings (changed in /etc/macos-gpu.conf, not here) ----
+GPU=""                                  # PCI address such as 0000:03:00.0; empty = find it
+OWNER=""                                # the user who runs the VM; empty = whoever called sudo
+VM_ARGS=/etc/macos-gpu.args             # the VM's QEMU arguments, one per line
+KEYBOARD=""                             # /dev/input/by-id/...-event-kbd; empty = find it, when there is only one
+MOUSE=""                                # /dev/input/by-id/...-event-mouse; the same
+DISPLAY_MANAGER=display-manager.service
+STOP_SERVICES="lactd.service"           # services that keep the card open; stopped before, started again after (when they were running)
+RESTART_SERVICES="coolercontrold.service"   # services that should look at the card again afterwards (when they were running)
+QEMU=qemu-system-x86_64
+RESERVE_MB=2048                         # memory that must stay free for Linux
+
+KNOWN_IDS="0x7550 0x7551"               # Navi 48: RX 9070 XT / 9070 / 9070 GRE, Radeon AI PRO R9700
+CONF=/etc/macos-gpu.conf; LOG=/var/log/macos-gpu.log; RUNDIR=/run/macos-gpu; UNIT=macos-gpu
+T_DRIVER=60; T_CLOSE=40; T_MAC=90       # seconds: one driver step, closing the desktop, the Mac's shutdown
+
+# ---- test mode: a pretend /sys, never as root (tests/run.sh) ----
+R=${MACOS_GPU_TESTROOT:-}
+if [ -n "$R" ]; then
+  [ "$EUID" != 0 ] || { echo "test mode refuses to run as root" >&2; exit 2; }
+  [ -x "$R/bin/systemctl" ] && [ -x "$R/hook" ] || { echo "test mode needs the pretend PC that tests/run.sh makes" >&2; exit 2; }
+  CONF=$R/conf; LOG=$R/log; RUNDIR=$R/run; T_DRIVER=1; T_CLOSE=3; T_MAC=3; PATH=$R/bin:$PATH; export PATH R
+fi
+S=$R/sys/bus/pci
+SELF=$(readlink -f "$0")
+DRY=0; LOGGING=0; CLOSED=0; TAKEN=0; STUCK=0; POWER=""; ENDNOW=0; VM=0; INHIBIT=0; WERE_UP=""; PLANNED=""
+
+say() {
+  local line; line="$(date '+%F %T') $*"; echo "$line"
+  if [ $DRY = 0 ] && [ $LOGGING = 1 ]; then echo "$line" >> "$LOG"; sync -d "$LOG" 2>/dev/null; fi   # on the disk at once, in case the PC freezes
+}
+die() { echo "macos-gpu: $*" >&2; exit 2; }
+run() { if [ $DRY = 1 ]; then echo "    would run:   $*"; else "$@"; fi; }
+
+# put VALUE FILE [SECONDS]: write to a kernel file with a time limit. A program stuck inside a driver cannot be killed, so it is
+# watched from outside and given up on.
+put() {
+  local value=$1 file=$2 limit=${3:-15} pid n=0
+  if [ $DRY = 1 ]; then echo "    would write: $value > ${file#"$R"}"; return 0; fi
+  ( echo "$value" > "$file" ) 2>>"$LOG" & pid=$!
+  while kill -0 $pid 2>/dev/null; do
+    n=$((n+1)); [ $n -gt $((limit*5)) ] && { say "STUCK: writing '$value' to ${file#"$R"} did not finish in $limit s"; STUCK=1; return 1; }
+    sleep 0.2
+  done
+  wait $pid || { say "FAILED: writing '$value' to ${file#"$R"}"; return 1; }
+  [ -n "$R" ] && "$R/hook" "$value" "$file"
+  return 0
+}
+
+# ---- settings ----
+trusted() { # FILE [UID]: only root (or that user) can change the file
+  local owner; owner=$(stat -Lc %u "$1")
+  { [ "$owner" = 0 ] || [ "$owner" = "${2:-0}" ] || { [ -n "$R" ] && [ "$owner" = "$EUID" ]; }; } && [ $(( 0$(stat -Lc %a "$1") & 022 )) = 0 ]
+}
+as_owner() { if [ -n "$R" ]; then "$@"; else setpriv --reuid "$OWNER" --regid "$(id -g "$OWNER")" --init-groups "$@"; fi; }
+load_conf() {
+  local line key value n=0
+  [ -e "$CONF" ] || return 0
+  trusted "$CONF" || die "$CONF must belong to root and be writable by root only (sudo chown root: $CONF; sudo chmod 644 $CONF)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n+1)); [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ $line =~ ^[[:space:]]*([A-Z_]+)=(.*[^[:space:]]|)[[:space:]]*$ ]] || die "$CONF line $n is not NAME=value: $line"
+    key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+    [[ $value =~ ^\"([^\"]*)\"$ ]] && value=${BASH_REMATCH[1]}
+    case $key in
+      GPU|OWNER|VM_ARGS|KEYBOARD|MOUSE|DISPLAY_MANAGER|STOP_SERVICES|RESTART_SERVICES|QEMU|RESERVE_MB) printf -v "$key" %s "$value" ;;
+      *) die "$CONF line $n: unknown setting $key" ;;
+    esac
+  done < "$CONF"
+}
+one_of() { # the only existing file matching a pattern, or nothing
+  local f found=""
+  for f in $1; do [ -e "$f" ] || continue; [ -n "$found" ] && return 0; found=$f; done
+  echo "$found"
+}
+find_card() {
+  local d id found=""
+  for d in "$S"/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ] || continue
+    id=$(cat "$d/device"); [[ " $KNOWN_IDS " == *" $id "* ]] || continue
+    [ -n "$found" ] && return 0; found=$(basename "$d")
+  done
+  echo "$found"
+}
+settle() { # fill in what the settings file left open
+  load_conf
+  [ -n "$GPU" ] || GPU=$(find_card)
+  [ -n "$GPU" ] || GPU=none
+  AUD=${GPU%.*}.1; G=$S/devices/$GPU; A=$S/devices/$AUD
+  [ -n "$OWNER" ] || OWNER=${SUDO_USER:-}
+  [ -n "$KEYBOARD" ] || KEYBOARD=$(one_of "$R/dev/input/by-id/*-event-kbd")
+  [ -n "$MOUSE" ] || MOUSE=$(one_of "$R/dev/input/by-id/*-event-mouse")
+}
+
+# ---- looking ----
+driver_of() { local l; [ -n "$PLANNED" ] && { echo "$PLANNED"; return; }; l=$(readlink "$S/devices/$1/driver" 2>/dev/null) && basename "$l" || echo none; }
+port() { basename "$(dirname "$(readlink -f "$G")")"; }                # the card's own switch port, one step above it
+window() { lspci -vv -s "$GPU" 2>/dev/null | sed -n 's/.*BAR 0: current size: \([0-9]*[MG]B\).*/\1/p'; }
+functions_under() { command ls "$1" 2>/dev/null | grep -E '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]$'; }
+groups_of_card() { local d; for d in "$G" "$A"; do [ -e "$d/iommu_group" ] && basename "$(readlink -f "$d/iommu_group")"; done | sort -un; }
+sound_nodes() {
+  local c; for c in "$R"/sys/class/sound/card*; do
+    [ -e "$c" ] && readlink -f "$c/device" | grep -qF "$AUD" && echo "$R"/dev/snd/*C"${c##*card}"*
+  done
+}
+holders() { # programs that have the card open, as "name(pid)"
+  local p
+  # shellcheck disable=SC2046
+  for p in $(fuser "$R"/dev/dri/card* "$R"/dev/dri/renderD* "$R"/dev/kfd "$R"/dev/fb0 $(sound_nodes) 2>/dev/null | tr -s ' ' '\n' | sort -un); do
+    echo -n "$(ps -o comm= -p "$p" 2>/dev/null || echo '?')($p) "
+  done
+}
+desktop_sessions() { loginctl list-sessions --no-legend 2>/dev/null | awk '$4=="seat0"{print $1, $2}'; }   # "session uid"
+
+# ---- the VM's arguments ----
+read_vm_args() { # into the array ARGS
+  local line; ARGS=(); [ -r "$VM_ARGS" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    line="${line#"${line%%[![:space:]]*}"}"; ARGS+=("${line%"${line##*[![:space:]]}"}")
+  done < "$VM_ARGS"
+  [ ${#ARGS[@]} -gt 0 ]
+}
+value_of() { local i; for ((i=0; i<${#ARGS[@]}-1; i++)); do [ "${ARGS[i]}" = "$1" ] && { echo "${ARGS[i+1]}"; return; }; done; }
+vm_name() { local n; n=$(value_of -name); n=${n%%,*}; echo "${n#guest=}"; }
+vm_memory() { # in MB
+  local m; m=$(value_of -m); m=${m#size=}; m=${m%%,*}
+  case $m in *[Gg]) m=${m%?}; [[ $m =~ ^[0-9]+$ ]] && echo $((m*1024)) ;; *[Mm]) m=${m%?}; [[ $m =~ ^[0-9]+$ ]] && echo "$m" ;; *) [[ $m =~ ^[0-9]+$ ]] && echo "$m" ;; esac
+}
+vm_running() { local n; n=$(vm_name); [ -n "$n" ] && pgrep -f "^[^ ]*qemu[^ ]* (.* )?-name (guest=)?$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$n")" >/dev/null; }
+unwanted_args() { # arguments that do not fit a VM whose only screen is the real card
+  local a; for a in "${ARGS[@]}"; do
+    case $a in
+      -display|-vga|-nographic|-sdl|-gtk|-vnc|-spice|-daemonize|-no-shutdown|-S) echo "$a" ;;
+      VGA*|vmware-svga*|qxl*|virtio-vga*|virtio-gpu*|bochs-display*|ramfb*|cirrus-vga*|secondary-vga*|vfio-pci*) echo "-device ${a%%,*}" ;;
+    esac
+  done
+}
+gpu_args() { # what this script adds
+  EXTRA=(-no-reboot -vga none -display none
+    # a plain PCI slot behind Proxmox's pair of bridges: as a PCIe device macOS stops while it sets PCI up
+    -device "i82801b11-bridge,id=handover-dmi,bus=pcie.0,addr=0x1e"
+    -device "pci-bridge,id=handover-pci,bus=handover-dmi,addr=0x1,chassis_nr=1"
+    -device "vfio-pci,host=$GPU,id=handover-gpu,bus=handover-pci,addr=0x10,x-vga=on"
+    -device "qemu-xhci,id=handover-usb" -device "usb-kbd,bus=handover-usb.0" -device "usb-mouse,bus=handover-usb.0"
+    -object "input-linux,id=handover-kbd,evdev=$KEYBOARD,grab_all=on,repeat=on"
+    -object "input-linux,id=handover-mouse,evdev=$MOUSE"
+    -monitor "unix:$RUNDIR/monitor.sock,server=on,wait=off")
+}
+
+# ---- check ----
+check() {
+  local bad=0 owner_ok=0 x k f id need
+  ok() { echo "  ok    $*"; }; no() { echo "  NO    $*"; bad=1; }; note() { echo "  note  $*"; }
+  id=$(cat "$G/device" 2>/dev/null)
+  if [ "$GPU" = none ]; then no "no RX 9070-series card found, or more than one: set GPU= in $CONF"
+  elif [ "$(cat "$G/vendor" 2>/dev/null)" != 0x1002 ] || [[ " $KNOWN_IDS " != *" ${id:-?} "* ]]; then no "$GPU is not a card this script knows (Navi 48: RX 9070 XT, 9070, 9070 GRE, R9700)"
+  else ok "card at $GPU"; fi
+  if [ "$GPU" != none ]; then
+    [ "$(driver_of "$GPU")" = amdgpu ] && ok "Linux has the card" || no "Linux does not have the card now (driver: $(driver_of "$GPU")); try: macos-gpu back"
+    x=$(functions_under "$S/devices/$(port)" | grep -vxF -e "$GPU" -e "$AUD" | tr '\n' ' ')
+    [ -z "$x" ] && ok "nothing else shares the card's reset line" || no "these devices would be reset together with the card: $x"
+    [ -e "$S/devices/$(port)/reset_subordinate" ] && ok "the kernel can cold-reset the card" || no "this kernel has no reset_subordinate: a newer one is needed"
+    if [ -e "$G/iommu_group" ]; then
+      x=""; for k in $(functions_under "$G/iommu_group/devices"); do
+        [ "$k" = "$GPU" ] || [ "$k" = "$AUD" ] || [[ $(cat "$S/devices/$k/class" 2>/dev/null) == 0x0604* ]] || x="$x$k "
+      done
+      [ -z "$x" ] && ok "the card has an IOMMU group of its own" || no "the card shares its IOMMU group with: $x(try another slot)"
+    else no "the IOMMU is off: turn it on in the BIOS (AMD-Vi / SVM IOMMU, Intel VT-d)"; fi
+    k=$(cat "$G/resource0_resize" 2>/dev/null || echo 0)
+    (( 0x$k & 0x100 )) && ok "the card's memory window can shrink to 256 MB" || no "the card's memory window cannot be resized (is Resizable BAR on in the BIOS?)"
+  fi
+  for x in vfio-pci vfio_iommu_type1; do modinfo -n $x >/dev/null 2>&1 && ok "module $x" || no "module $x is missing for the running kernel (kernel updated without a restart?)"; done
+  for x in "$QEMU" fuser socat lspci setpci python3 setpriv systemd-run loginctl; do command -v "$x" >/dev/null || no "program missing: $x"; done
+  if [ -r "$R/sys/kernel/security/lockdown" ] && ! grep -qF '[none]' "$R/sys/kernel/security/lockdown"; then
+    no "kernel lockdown is on (it often comes with Secure Boot): the script cannot see whether the card is cold"; fi
+  systemctl cat "$DISPLAY_MANAGER" >/dev/null 2>&1 && ok "login screen: $DISPLAY_MANAGER" || no "there is no $DISPLAY_MANAGER here: set DISPLAY_MANAGER= in $CONF"
+  if [ -z "$OWNER" ] || ! id -u "$OWNER" >/dev/null 2>&1; then no "set OWNER= in $CONF to the user who runs the VM"
+  elif [ "$(id -u "$OWNER")" = 0 ]; then no "OWNER must be an ordinary user, not root"
+  else ok "the VM runs as $OWNER"; owner_ok=1; fi
+  [ $owner_ok = 0 ] || as_owner test -r "$R/dev/kvm" -a -w "$R/dev/kvm" || no "$OWNER cannot use /dev/kvm (is virtualisation on in the BIOS? is $OWNER in the group kvm?)"
+  if read_vm_args; then
+    trusted "$VM_ARGS" "$(id -u "${OWNER:-root}" 2>/dev/null)" || no "$VM_ARGS must belong to root or $OWNER, and nobody else may be able to change it (sudo chmod go-w $VM_ARGS)"
+    x=$(vm_memory); [ -n "$x" ] && ok "VM arguments in $VM_ARGS, $x MB of memory" || no "$VM_ARGS has no readable -m (use for example 16G)"
+    [ -n "$(vm_name)" ] || no "$VM_ARGS needs a -name, so that a running VM can be recognised"
+    [[ "$(value_of -machine)$(value_of -M)" == *q35* ]] || no "$VM_ARGS must use the q35 machine"
+    x=$(unwanted_args | tr '\n' ' '); [ -z "$x" ] || no "take these out of $VM_ARGS, the real card replaces them: $x"
+    for x in "${ARGS[@]}"; do
+      [[ $x =~ (^|,)file=(/[^,]+) ]] || continue
+      f=${BASH_REMATCH[2]}; need=(-r "$f"); [[ $x =~ readonly=on|snapshot=on|media=cdrom ]] || need+=(-a -w "$f")
+      if [ ! -e "$f" ]; then no "missing file: $f"; elif [ $owner_ok = 1 ] && ! as_owner test "${need[@]}"; then no "$OWNER may not open $f"; fi
+    done
+    vm_running && no "the VM is running: shut it down first" || ok "the VM is off"
+  else no "no VM arguments: put them in $VM_ARGS (examples/macos-gpu.args shows how)"; fi
+  for x in KEYBOARD MOUSE; do
+    if [ -n "${!x}" ] && [ -e "${!x}" ]; then
+      [ $owner_ok = 0 ] || as_owner test -r "${!x}" -a -w "${!x}" || { no "$OWNER may not open $(basename "${!x}"): sudo usermod -aG input $OWNER"; continue; }
+      ok "$(tr '[:upper:]' '[:lower:]' <<<$x): $(basename "${!x}")"; continue
+    fi
+    no "set $x= in $CONF to one of:"; for f in "$R"/dev/input/by-id/*-event-"$([ $x = MOUSE ] && echo mouse || echo kbd)"; do echo "          $f"; done
+  done
+  [ -e "$R/var/lib/pacman/db.lck" ] && no "a package update is running"
+  x=""; for k in sshd.service ssh.service sshd.socket ssh.socket; do systemctl is-active -q $k && x=$k; done
+  [ -n "$x" ] && ok "SSH is on: the way back in without a screen" || no "SSH is off: without it there is no way in when the screen stays black"
+  [ "$(cat "$R/sys/class/watchdog/watchdog0/state" 2>/dev/null)" = active ] && ok "hardware watchdog armed: a frozen PC should restart by itself" || note "no hardware watchdog armed: a frozen PC needs the reset button (README: Watchdog)"
+  note "has the card open now: $(holders)"
+  return $bad
+}
+
+# ---- the steps ----
+close_desktop() {
+  local n=0 h s uid mb need
+  say "closing the Linux desktop"; CLOSED=1
+  for s in $STOP_SERVICES $RESTART_SERVICES; do systemctl is-active -q "$s" && WERE_UP="$WERE_UP $s"; done
+  h=$(desktop_sessions)
+  run systemctl stop "$DISPLAY_MANAGER"
+  while read -r s uid; do [ -n "$s" ] && { run loginctl terminate-session "$s"; run systemctl stop "user@$uid.service"; }; done <<<"$h"
+  for s in $STOP_SERVICES; do [[ " $WERE_UP " == *" $s "* ]] && run systemctl stop "$s"; done
+  [ $DRY = 1 ] && { echo "    would wait up to $T_CLOSE s until no program has the card open, or else give up and reopen the desktop"; return 0; }
+  while h=$(holders); [ -n "$h" ]; do
+    n=$((n+1)); [ $n -gt $T_CLOSE ] && { say "GIVING UP: these programs still have the card open: $h"; return 1; }
+    sleep 1
+  done
+  mb=$(awk '/^MemAvailable/{print int($2/1024)}' "$R/proc/meminfo"); need=$(( $(vm_memory) + RESERVE_MB ))
+  [ "$mb" -ge $need ] || { say "GIVING UP: $mb MB of memory are free, the Mac and Linux need $need"; return 1; }
+}
+security_processor_off() { # it must be stopped before the Mac's driver starts it
+  local state
+  [ $DRY = 1 ] && { echo "    would read the card's security processor and stop here unless it is off"; return 0; }
+  if [ -n "$R" ]; then state=$(cat "$R/psp"); else
+  state=$(python3 -I - "$G/resource5" <<'PY'
+import mmap, os, struct, sys
+m = mmap.mmap(os.open(sys.argv[1], os.O_RDONLY | os.O_SYNC), 0x80000, mmap.MAP_SHARED, mmap.PROT_READ)
+v = struct.unpack_from("<I", m, (0x16000 + 0x91) * 4)[0]          # MP0 C2PMSG_145: the PSP's operating system
+print("unreadable" if v == 0xffffffff else "running" if v else "off")
+PY
+  ); fi
+  say "the card's security processor is: ${state:-unreadable}"; [ "$state" = off ]
+}
+cold_reset() {
+  local p; p=$S/devices/$(port)
+  [ -n "$POWER" ] || POWER=$(cat "$G/power/control" 2>/dev/null)
+  put on "$G/power/control"; put 1 "$p/reset_subordinate" 30 || return 1
+  run sleep 1; run setpci -s "$GPU" COMMAND=0002:0002
+}
+text_consoles() { # 1 = on the card, 0 = off it
+  local c; for c in "$R"/sys/class/vtconsole/vtcon*; do grep -q 'frame buffer' "$c/name" 2>/dev/null && put "$1" "$c/bind"; done; return 0
+}
+take_card() {
+  local d
+  say "taking the card from Linux"; TAKEN=1; run sync; text_consoles 0
+  for d in "$AUD" "$GPU"; do [ "$(driver_of "$d")" = none ] || put "$d" "$S/devices/$d/driver/unbind" $T_DRIVER || return 1; done
+  run modprobe -a vfio-pci vfio_iommu_type1 || { say "FAILED: the vfio modules do not load"; return 1; }
+  put 8 "$G/resource0_resize" 30 || return 1                              # 2^8 MB = 256 MB
+  for d in "$GPU" "$AUD"; do [ -e "$S/devices/$d" ] && { put vfio-pci "$S/devices/$d/driver_override"; put "$d" "$S/drivers_probe" $T_DRIVER; }; done
+  if [ $DRY = 1 ]; then PLANNED=vfio-pci; else
+    for d in "$GPU" "$AUD"; do
+      [ ! -e "$S/devices/$d" ] || [ "$(driver_of "$d")" = vfio-pci ] || { say "FAILED: $d is on driver $(driver_of "$d"), not on vfio-pci"; return 1; }
+    done
+  fi
+  cold_reset || return 1
+  security_processor_off || { say "GIVING UP: the card is not cold, starting the Mac now could freeze the PC"; return 1; }
+  [ $DRY = 1 ] || say "memory window: $(window)"
+}
+start_vm() {
+  local g
+  for g in $(groups_of_card); do run chown "$OWNER" "$R/dev/vfio/$g"; done
+  run install -d -o "$OWNER" -m 700 "$RUNDIR"
+  gpu_args
+  if [ $DRY = 1 ]; then echo "    would start as $OWNER: $QEMU, the arguments in $VM_ARGS, and:"; printf '      %s\n' "${EXTRA[@]}"; return 0; fi
+  say "starting the Mac"
+  if [ -n "$R" ]; then "$QEMU" "${ARGS[@]}" "${EXTRA[@]}" >> "$LOG" 2>&1 &
+  else setpriv --reuid "$OWNER" --regid "$(id -g "$OWNER")" --init-groups --reset-env "$(command -v "$QEMU")" "${ARGS[@]}" "${EXTRA[@]}" >> "$LOG" 2>&1 & fi
+  VM=$!
+}
+tell_vm() { echo "$1" | timeout 5 socat - "UNIX-CONNECT:$RUNDIR/monitor.sock" >/dev/null 2>&1; }
+stop_vm() { # ask the Mac to shut down, then insist
+  local n=0; { [ $VM != 0 ] && kill -0 $VM 2>/dev/null; } || return 0
+  say "asking the Mac to shut down"; tell_vm 'sendkey ctrl-alt-meta_l-power'; sleep 6; tell_vm 'sendkey ret'
+  while kill -0 $VM 2>/dev/null; do
+    n=$((n+1))
+    [ $n = $T_MAC ] && { say "the Mac did not shut down in $T_MAC s: switching the VM off"; tell_vm quit; }
+    [ $n = $((T_MAC+10)) ] && kill -9 $VM
+    [ $n -gt $((T_MAC+30)) ] && { say "STUCK: the VM does not end"; STUCK=1; return 1; }
+    sleep 1
+  done
+}
+give_back() {
+  local w try d
+  say "giving the card back to Linux"
+  for d in "$GPU" "$AUD"; do [ -e "$S/devices/$d" ] && put "" "$S/devices/$d/driver_override"; done
+  [ $STUCK = 1 ] && return 1
+  case $(driver_of "$GPU") in amdgpu|none) ;; *) put "$GPU" "$G/driver/unbind" $T_DRIVER || return 1 ;; esac
+  case $(driver_of "$AUD") in snd_hda_intel|none) ;; *) put "$AUD" "$A/driver/unbind" $T_DRIVER ;; esac
+  for try in 1 2; do
+    [ "$(driver_of "$GPU")" = amdgpu ] && break
+    put "$GPU" "$S/drivers/amdgpu/bind" $T_DRIVER; [ $DRY = 1 ] && break
+    [ $STUCK = 1 ] && return 1
+    [ "$(driver_of "$GPU")" = amdgpu ] && break
+    [ $try = 1 ] && { say "amdgpu did not take the card: cold reset, then once more"; cold_reset; }
+  done
+  [ $DRY = 1 ] || [ "$(driver_of "$GPU")" = amdgpu ] || return 1
+  [ ! -e "$A" ] || [ "$(driver_of "$AUD")" = snd_hda_intel ] || put "$AUD" "$S/drivers/snd_hda_intel/bind" 30
+  put "${POWER:-auto}" "$G/power/control"; text_consoles 1
+  [ $DRY = 1 ] && return 0
+  w=$(window); say "Linux has the card again, memory window $w"
+  [ "$w" = 256MB ] && say "NOTE: the window stayed at 256 MB: games will be slower until the PC restarts"
+  return 0
+}
+finish() { # undo what was done, whatever happened before
+  local s
+  [ $INHIBIT != 0 ] && kill $INHIBIT 2>/dev/null
+  if [ $DRY = 0 ] && [ "$(systemctl is-system-running 2>/dev/null)" = stopping ]; then say "the PC is shutting down: the card stays where it is"; return 0; fi
+  if [ $TAKEN = 1 ] && ! give_back; then
+    say "THE PICTURE DID NOT COME BACK. Linux is still running: press the power button briefly for a clean shutdown, or use SSH (macos-gpu log)"; return 1
+  fi
+  [ $CLOSED = 1 ] || return 0
+  for s in $WERE_UP; do run systemctl restart "$s"; done
+  run systemctl start "$DISPLAY_MANAGER" || { say "FAILED: $DISPLAY_MANAGER does not start; the card is with Linux again"; return 1; }
+  [ $DRY = 1 ] || say "the login screen is back"
+}
+turn() { # the whole hand-over. MINUTES 0 = until the Mac shuts down
+  local minutes=$1 end=0 rc=1
+  if [ $DRY = 0 ]; then
+    [ -e "$LOG" ] && mv -f "$LOG" "$LOG.1"; ( umask 022; : > "$LOG" ); LOGGING=1
+    say "macos-gpu $VERSION, kernel $(uname -r), $([ "$minutes" = 0 ] && echo "no time limit" || echo "limit $minutes minutes")"
+    trap 'ENDNOW=1' TERM INT HUP
+    systemd-inhibit --what=sleep:idle --who=macos-gpu --why="the Mac has the graphics card" sleep infinity & INHIBIT=$!
+  fi
+  if close_desktop && [ $ENDNOW = 0 ] && take_card && [ $ENDNOW = 0 ] && start_vm; then
+    if [ $DRY = 1 ]; then echo "    would now wait until the Mac shuts down$([ "$minutes" = 0 ] || echo ", at most $minutes minutes")"; rc=0; else
+      [ "$minutes" = 0 ] || end=$(( $(date +%s) + minutes*60 ))
+      while kill -0 $VM 2>/dev/null; do
+        [ $ENDNOW = 1 ] && { say "asked to give the card back"; stop_vm; break; }
+        [ $end != 0 ] && [ "$(date +%s)" -ge $end ] && { say "the $minutes minutes are over"; stop_vm; break; }
+        sleep 1
+      done
+      [ $STUCK = 1 ] || { wait $VM; rc=$?; say "the Mac has ended (code $rc)"; }
+    fi
+  fi
+  finish || rc=1
+  return $rc
+}
+
+# ---- commands ----
+as_root() { [ -n "$R" ] || [ "$EUID" = 0 ] || exec sudo -- "$SELF" "$@"; }
+active() { systemctl is-active -q $UNIT; }
+case "${1:-}" in
+check) as_root "$@"; settle; if check; then echo "Ready."; else echo "Not ready."; exit 1; fi ;;
+plan) as_root "$@"; settle; read_vm_args || die "no VM arguments in $VM_ARGS"; [ "$GPU" != none ] || die "no card found"; DRY=1; turn 10 ;;
+trial|start)
+  MINUTES=0; [ "$1" = trial ] && MINUTES=${2:-10}
+  [[ $MINUTES =~ ^[0-9]{1,3}$ ]] || die "minutes: a number from 1 to 999"; MINUTES=$((10#$MINUTES)); [ "$1" = trial ] && [ $MINUTES = 0 ] && MINUTES=10
+  as_root "$@"; active && die "the Mac already has the card"
+  settle; check || { echo "Not ready: nothing was changed."; exit 1; }
+  echo; echo "This closes the Linux desktop and EVERY open program (save your work first) and gives the graphics card to the Mac."
+  [ $MINUTES != 0 ] && echo "Linux takes it back after $MINUTES minutes, or as soon as the Mac shuts down." || echo "Linux takes it back when the Mac shuts down."
+  echo "If the screen stays black: press the PC's power button briefly for a clean shutdown. In the worst case the whole PC can freeze."
+  read -rp "Type yes to go on: " answer; [ "$answer" = yes ] || { echo "Nothing was changed."; exit 1; }
+  # a system service of its own: started from the desktop, it would end together with the desktop
+  if [ -n "$R" ]; then turn $MINUTES; else
+    exec systemd-run --unit=$UNIT --collect --description="macOS VM on the graphics card" -p Type=exec -p KillMode=mixed \
+      -p TimeoutStopSec=600 -p LimitMEMLOCK=infinity --setenv=SUDO_USER="$OWNER" -- "$SELF" _turn $MINUTES
+  fi ;;
+_turn) { [ -n "$R" ] || { [ "$EUID" = 0 ] && [ -n "${INVOCATION_ID:-}" ]; }; } && [[ ${2:-} =~ ^[0-9]+$ ]] || die "internal: use trial or start"
+  settle; read_vm_args || die "no VM arguments in $VM_ARGS"; turn "$2" ;;
+back)
+  as_root "$@"; settle
+  if active; then echo "Asking the Mac to shut down, then taking the card back (this can take a few minutes)."; systemctl stop $UNIT; tail -n 4 "$LOG"
+  elif [ "$GPU" = none ]; then die "no card found: set GPU= in $CONF"
+  elif read_vm_args && vm_running; then die "the VM is still running: shut it down first"
+  elif [ "$(driver_of "$GPU")" = amdgpu ] && systemctl is-active -q "$DISPLAY_MANAGER"; then echo "Linux already has the card."
+  else # a hand-over was cut off half-way: finish it, even when the SSH connection drops meanwhile
+    trap '' HUP INT TERM PIPE; LOGGING=1; TAKEN=1; CLOSED=1
+    for s in $STOP_SERVICES; do systemctl is-enabled -q "$s" 2>/dev/null && WERE_UP="$WERE_UP $s"; done
+    finish
+  fi ;;
+status) settle; if active; then echo "The Mac has the card."; else echo "No hand-over is running. The card's driver: $(driver_of "$GPU")."; fi; [ -r "$LOG" ] && tail -n 5 "$LOG"; true ;;
+log) cat "$LOG" ;;
+version|--version) echo "macos-gpu $VERSION" ;;
+""|help|-h|--help) sed -n '2,/^# Settings/p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command: $1 (try: macos-gpu help)" ;;
+esac
